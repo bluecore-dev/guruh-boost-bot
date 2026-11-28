@@ -1,0 +1,250 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum AdminRole {
+  OWNER
+  ADMIN
+}
+
+enum OrderStatus {
+  /// Receipt received, waiting for an admin.
+  PENDING
+  /// Approved, waiting for a free slot in the group.
+  QUEUED
+  /// The channel is connected to the group right now.
+  ACTIVE
+  /// Approved as an extension of an already connected channel (see mergedIntoId).
+  MERGED
+  /// Time is over — disconnected automatically.
+  DONE
+  /// An admin disconnected it before the time was over.
+  STOPPED
+  /// An admin declined the receipt.
+  REJECTED
+  /// Cancelled before it started (by an admin, from the queue).
+  CANCELLED
+}
+
+enum BroadcastStatus {
+  PENDING
+  RUNNING
+  DONE
+  CANCELLED
+}
+
+/// Everyone who has ever written to the bot in private. id = Telegram user id.
+model User {
+  id           BigInt    @id
+  firstName    String    @default("") @map("first_name")
+  lastName     String?   @map("last_name")
+  username     String?
+  languageCode String?   @map("language_code")
+  createdAt    DateTime  @default(now()) @map("created_at")
+  lastSeenAt   DateTime  @default(now()) @map("last_seen_at")
+  /// Set when Telegram answers 403 (user blocked the bot); cleared on the next message.
+  blockedAt    DateTime? @map("blocked_at")
+
+  @@index([createdAt])
+  @@map("users")
+}
+
+model Admin {
+  userId    BigInt    @id @map("user_id")
+  role      AdminRole @default(ADMIN)
+  name      String    @default("")
+  addedById BigInt?   @map("added_by_id")
+  createdAt DateTime  @default(now()) @map("created_at")
+
+  @@map("admins")
+}
+
+/// A group the bot guards. Channels are sold as time-limited mandatory subscriptions in it.
+model Group {
+  id            Int       @id @default(autoincrement())
+  chatId        BigInt    @unique @map("chat_id")
+  title         String
+  username      String?
+  inviteLink    String?   @map("invite_link")
+  /// Admin's text shown in the showcase (Telegram HTML).
+  about         String    @default("")
+  /// Showcase picture uploaded by an admin (file_id); wins over the chat photo.
+  bannerFileId  String?   @map("banner_file_id")
+  /// big_file_id of the current chat photo — can only be downloaded, not re-sent.
+  photoSrcId    String?   @map("photo_src_id")
+  /// big_file_unique_id of the current chat photo, to notice a new photo.
+  photoUniqueId String?   @map("photo_unique_id")
+  /// file_id of our uploaded copy of the chat photo (null = upload on the next showcase).
+  photoFileId   String?   @map("photo_file_id")
+  memberCount   Int       @default(0) @map("member_count")
+  refreshedAt   DateTime? @map("refreshed_at")
+  /// How many channels may be connected at the same time.
+  slots         Int       @default(1)
+  /// Confirmed by an admin: subscriptions are enforced and the group is offered to advertisers.
+  approved      Boolean   @default(false)
+  /// Offered in the showcase (orders accepted).
+  listed        Boolean   @default(true)
+  /// Post a message in the group when a channel gets connected.
+  announce      Boolean   @default(true)
+  botIsAdmin    Boolean   @default(false) @map("bot_is_admin")
+  botCanDelete  Boolean   @default(false) @map("bot_can_delete")
+  /// The bot was removed from the group.
+  leftAt        DateTime? @map("left_at")
+  addedById     BigInt?   @map("added_by_id")
+  position      Int       @default(0)
+  createdAt     DateTime  @default(now()) @map("created_at")
+  tariffs       Tariff[]
+  orders        Order[]
+
+  @@map("groups")
+}
+
+model Tariff {
+  id        Int      @id @default(autoincrement())
+  groupId   Int      @map("group_id")
+  hours     Int
+  /// so'm
+  price     Int
+  createdAt DateTime @default(now()) @map("created_at")
+  group     Group    @relation(fields: [groupId], references: [id], onDelete: Cascade)
+
+  @@unique([groupId, hours])
+  @@map("tariffs")
+}
+
+/// One purchase (or an admin's free connection). While ACTIVE it is the mandatory subscription itself.
+model Order {
+  id              Int         @id @default(autoincrement())
+  /// Who ordered (the client; for manual connections — the admin).
+  userId          BigInt      @map("user_id")
+  groupId         Int         @map("group_id")
+  /// Ordered hours; 0 = without a time limit (admin's manual connection only).
+  hours           Int
+  /// so'm; 0 for manual connections.
+  price           Int
+  channelId       BigInt      @map("channel_id")
+  channelTitle    String      @map("channel_title")
+  channelUsername String?     @map("channel_username")
+  /// Link the group warning points to (t.me/username or an invite link made by the bot).
+  channelLink     String?     @map("channel_link")
+  status          OrderStatus
+  manual          Boolean     @default(false)
+  receiptFileId   String?     @map("receipt_file_id")
+  /// photo | document
+  receiptKind     String?     @map("receipt_kind")
+  /// Admin notification messages [{ chat, msg }] — edited once the order is decided.
+  notices         Json        @default("[]")
+  createdAt       DateTime    @default(now()) @map("created_at")
+  decidedAt       DateTime?   @map("decided_at")
+  decidedById     BigInt?     @map("decided_by_id")
+  rejectReason    String?     @map("reject_reason")
+  startsAt        DateTime?   @map("starts_at")
+  /// null while not started, and for connections without a time limit.
+  endsAt          DateTime?   @map("ends_at")
+  finishedAt      DateTime?   @map("finished_at")
+  /// For MERGED: the active order this one extended.
+  mergedIntoId    Int?        @map("merged_into_id")
+  /// Hours added on top: paid extensions and admin gifts.
+  extraHours      Int         @default(0) @map("extra_hours")
+  remindedAt      DateTime?   @map("reminded_at")
+  /// Our «new channel» post in the group, deleted when the connection ends.
+  announceMsgId   Int?        @map("announce_msg_id")
+  /// Problems already reported to the client (bot lost admin rights in the channel…), to avoid spam.
+  warnedAt        DateTime?   @map("warned_at")
+  group           Group       @relation(fields: [groupId], references: [id], onDelete: Cascade)
+  prompts         OrderPrompt[]
+
+  @@index([status])
+  @@index([userId, createdAt])
+  @@index([groupId, status])
+  @@map("orders")
+}
+
+/// Unique group members who were asked to join the order's channel, and whether they did.
+model OrderPrompt {
+  orderId      Int       @map("order_id")
+  userId       BigInt    @map("user_id")
+  createdAt    DateTime  @default(now()) @map("created_at")
+  subscribedAt DateTime? @map("subscribed_at")
+  order        Order     @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  @@id([orderId, userId])
+  @@map("order_prompts")
+}
+
+/// Messages written in the group per Tashkent day (the showcase's «daily activity»).
+model GroupDailyStat {
+  groupId  Int      @map("group_id")
+  day      DateTime @db.Date
+  messages Int      @default(0)
+
+  @@id([groupId, day])
+  @@map("group_daily_stats")
+}
+
+/// Distinct members who wrote in the group per day. Kept for a few days only.
+model GroupDailyUser {
+  groupId Int      @map("group_id")
+  day     DateTime @db.Date
+  userId  BigInt   @map("user_id")
+
+  @@id([groupId, day, userId])
+  @@map("group_daily_users")
+}
+
+model Setting {
+  key       String   @id
+  value     String
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@map("settings")
+}
+
+/// Wizard step of a user (client ordering, admin editing) — kept in the database so a restart does not lose it.
+model UserState {
+  userId    BigInt   @id @map("user_id")
+  step      String
+  data      Json     @default("{}")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@map("user_states")
+}
+
+/// Messages the bot deletes later (group warnings, announcements). Survives restarts.
+model CleanupTask {
+  id        Int      @id @default(autoincrement())
+  chatId    BigInt   @map("chat_id")
+  messageId Int      @map("message_id")
+  deleteAt  DateTime @map("delete_at")
+
+  @@index([deleteAt])
+  @@map("cleanup_tasks")
+}
+
+model Broadcast {
+  id              Int             @id @default(autoincrement())
+  createdById     BigInt          @map("created_by_id")
+  fromChatId      BigInt          @map("from_chat_id")
+  messageId       Int             @map("message_id")
+  status          BroadcastStatus @default(PENDING)
+  /// Last user id handled — the job resumes from here after a restart.
+  cursor          BigInt          @default(0)
+  total           Int             @default(0)
+  sent            Int             @default(0)
+  failed          Int             @default(0)
+  blocked         Int             @default(0)
+  statusChatId    BigInt?         @map("status_chat_id")
+  statusMessageId Int?            @map("status_message_id")
+  lockedUntil     DateTime?       @map("locked_until")
+  createdAt       DateTime        @default(now()) @map("created_at")
+  startedAt       DateTime?       @map("started_at")
+  finishedAt      DateTime?       @map("finished_at")
+
+  @@index([status])
+  @@map("broadcasts")
+}
